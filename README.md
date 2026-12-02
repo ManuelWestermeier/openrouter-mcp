@@ -17,8 +17,22 @@ Worker ── KV (AES-GCM: OpenRouter-Key + GitHub-Token pro Account)
 - `list_models` – Modelle und Anbieter
 - `openrouter_request` – beliebiger OpenRouter-Endpunkt
 - `http_request` – allgemeiner HTTP-Proxy (OpenRouter-Key wird nie mitgesendet)
-- Ausgabe in GitHub speichern: Parameter `save_to {repo, path, branch, message}`
+- `file_put` – Datei (Base64 oder Text) in ein GitHub-Repo schreiben (Claude → OpenRouter)
+- `file_get` – Datei aus GitHub lesen (OpenRouter → Claude): Audio/Bild als Medium, Text als Text, sonst Base64 (max. 1 MB inline)
+- Ausgabe in GitHub speichern: Parameter `save_to {repo, path, branch, message}` bei jedem Tool
 - Eingabe aus GitHub: `github:owner/repo/pfad[@ref]` als Medien-URL, `@github:` / `@github-data:` als Platzhalter
+
+Dateiaustausch, Beispiel Stimmklon:
+
+```
+Claude ──file_put──► GitHub-Repo ◄──save_to── OpenRouter
+   │                    │ ▲
+   │                    ▼ │
+   └─ ask_model (media: github:owner/repo/voice/a.wav)
+Claude ◄──file_get── GitHub-Repo (Ergebnis-Audio)
+```
+
+Das GitHub-Token ist beim Anlegen des Accounts Pflicht (Dateiaustausch läuft darüber).
 
 ## In claude.ai einbinden
 
@@ -52,11 +66,12 @@ Die URL ist das Passwort. Nicht weitergeben.
 
 ## Als Nutzer: Startseite und Dashboard
 
-Startseite des Workers öffnen, OpenRouter-Key eingeben (optional GitHub-Token, Einladungscode falls verlangt), „Starten“. Danach erscheint alles auf einer Seite:
+Startseite des Workers öffnen, OpenRouter-Key und GitHub-Token eingeben (Einladungscode falls verlangt), „Starten“. Danach erscheint alles auf einer Seite:
 
 - Connector-URL zum Kopieren
 - Nutzung: heute, Monat, gesamt (Aufrufe, Kosten, Tokens), Modelle, letzte Aufrufe
 - Limits: $ pro Tag, $ pro Monat, Aufrufe pro Tag. Leer = kein Limit. Bei Überschreitung antwortet der Server mit „Limit erreicht“.
+- Zugangsdaten ändern: neuer OpenRouter-Key und/oder neues GitHub-Token, die Connector-URL bleibt gleich
 - Abmelden / Account löschen (löscht auch die Nutzungsdaten)
 
 Der Browser merkt sich den Zugang. Wiederkehrend öffnest du einfach die Startseite. Auf einem anderen Gerät: `https://<worker>/#<token>` (Fragment geht nie an den Server).
@@ -103,4 +118,4 @@ wrangler deploy
 
 ## Tests
 
-`node test3.mjs` … `node test7.mjs` (Mock-Umgebung, kein Netzwerk nötig).
+`node test3.mjs` … `node test8.mjs` (Mock-Umgebung, kein Netzwerk nötig).

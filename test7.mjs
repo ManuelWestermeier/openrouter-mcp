@@ -10,7 +10,7 @@ globalThis.fetch = async (u, init) => {
 };
 const post = (p, b, h = {}) => w.fetch(new Request("https://w" + p, { method: "POST", headers: { "content-type": "application/json", ...h }, body: JSON.stringify(b) }), env);
 const call = async (t, args) => (await (await post("/mcp/" + t, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ask_model", arguments: args } })).json()).result;
-const s = await (await post("/signup", { openrouter_key: "sk-or-T" })).json();
+const s = await (await post("/signup", { openrouter_key: "sk-or-T", github_token: "ghT" })).json();
 console.log("token", s.token?.length === 64);
 await call(s.token, { model: "x/y", prompt: "a" }); await call(s.token, { model: "x/y", prompt: "b" });
 let st = await (await post("/api/state", { token: s.token })).json();

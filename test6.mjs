@@ -18,7 +18,7 @@ console.log("page", (await (await req("/", null, {}, "GET")).text()).includes("S
 console.log("bad key", (await (await req("/signup", { openrouter_key: "sk-or-bad" })).json()));
 console.log("bad gh", (await (await req("/signup", { openrouter_key: "sk-or-A", github_token: "ghbad" })).json()));
 const a = await (await req("/signup", { openrouter_key: "sk-or-A", github_token: "ghA" })).json(); console.log("A", a);
-const b = await (await req("/signup", { openrouter_key: "sk-or-B" })).json(); console.log("B", b);
+const b = await (await req("/signup", { openrouter_key: "sk-or-B", github_token: "ghB" })).json(); console.log("B", b);
 const ta = a.url.split("/").pop(), tb = b.url.split("/").pop();
 console.log("hash ok", ta === [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("sk-or-A")))].map(x => x.toString(16).padStart(2, "0")).join(""));
 console.log("stored plaintext?", [...kv.values()].some(v => v.includes("sk-or-")));

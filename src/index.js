@@ -96,6 +96,63 @@ for (const t of TOOLS) {
   };
 }
 
+TOOLS.push(
+  {
+    name: "file_put",
+    description: "Datei in ein GitHub-Repo des Accounts schreiben (Dateiaustausch Claude → OpenRouter). Danach per media 'github:owner/repo/pfad' oder '@github:owner/repo/pfad' in ask_model/openrouter_request verwenden. Inhalt als Base64 ('content_base64') oder Text ('text').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "owner/name" },
+        path: { type: "string", description: "Zieldatei, z. B. voice/sample.wav" },
+        content_base64: { type: "string", description: "Dateiinhalt als Base64" },
+        text: { type: "string", description: "Alternativ: Textinhalt" },
+        branch: { type: "string" },
+        message: { type: "string" },
+      },
+      required: ["repo", "path"],
+    },
+  },
+  {
+    name: "file_get",
+    description: "Datei aus einem GitHub-Repo des Accounts lesen (Dateiaustausch OpenRouter → Claude, z. B. mit save_to erzeugtes Audio). Audio/Bild kommen als Medium zurück, Text als Text, sonst Base64. 'as': 'base64' erzwingt Base64-Text (max. 1 MB).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        source: { type: "string", description: "owner/repo/pfad[@branch]" },
+        as: { type: "string", enum: ["auto", "base64", "text"] },
+      },
+      required: ["source"],
+    },
+  },
+);
+const TOOL_NAMES = TOOLS.map((t) => t.name).concat(["list_models"].filter((n) => !TOOLS.some((t) => t.name === n)));
+const MAX_PUT = 20 * 1024 * 1024, MAX_INLINE = 1024 * 1024, MAX_MEDIA = 8 * 1024 * 1024;
+async function filePut(args, env) {
+  if (typeof args.path !== "string" || !args.path || args.path.includes("..")) return toolText("'path' fehlt oder ungültig", true);
+  let bin;
+  if (typeof args.content_base64 === "string") {
+    try { bin = Uint8Array.from(atob(args.content_base64.replace(/^data:[^,]*,/, "").replace(/\s+/g, "")), (c) => c.charCodeAt(0)); } catch { return toolText("content_base64 ist kein gültiges Base64", true); }
+  } else if (typeof args.text === "string") bin = new TextEncoder().encode(args.text);
+  else return toolText("'content_base64' oder 'text' angeben", true);
+  if (bin.length > MAX_PUT) return toolText(`Datei zu groß (${bin.length} Bytes, max. ${MAX_PUT})`, true);
+  const link = await ghWrite(env, args.repo, args.path, bin, args.branch, args.message);
+  return toolText(`gespeichert: ${args.repo}/${args.path}${args.branch ? "@" + args.branch : ""} (${(bin.length / 1024).toFixed(0)} KB) ${link}\nVerwenden als: github:${args.repo}/${args.path}${args.branch ? "@" + args.branch : ""}`);
+}
+async function fileGet(args, env) {
+  if (typeof args.source !== "string") return toolText("'source' fehlt (owner/repo/pfad[@branch])", true);
+  const { buf, path, mime } = await ghRead(env, args.source.replace(/^github:/, ""));
+  const n = buf.byteLength, as = args.as || "auto";
+  const head = `${args.source} (${mime}, ${n} Bytes)`;
+  if (as === "auto" && /^(audio|image)\//.test(mime)) {
+    if (n > MAX_MEDIA) return toolText(`${head}: zu groß für Inline-Medium (max. ${MAX_MEDIA}). Mit as=base64 geht bis 1 MB.`, true);
+    return { content: [{ type: "text", text: head }, { type: mime.startsWith("audio") ? "audio" : "image", data: toBase64(buf), mimeType: mime }], isError: false };
+  }
+  if (n > MAX_INLINE) return toolText(`${head}: größer als ${MAX_INLINE} Bytes, nicht inline lesbar`, true);
+  if (as === "text" || (as === "auto" && TEXTY.test(mime))) return toolText(`${head}\n${new TextDecoder().decode(buf)}`);
+  return toolText(`${head}\n[base64]\n${toBase64(buf)}`);
+}
+
 const json = (obj, status = 200, extra = {}) =>
   new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...extra } });
 const rpcError = (id, code, message) => json({ jsonrpc: "2.0", id, error: { code, message } });
@@ -179,6 +236,24 @@ async function handleDash(request, url, env) {
   let b; try { b = await request.json(); } catch { return json({ error: "Ungültiges JSON" }, 400, hdr); }
   const id = await idFor(env, b?.token);
   if (!id) return json({ error: "Unbekannter Zugang" }, 401, hdr);
+  if (url.pathname === "/api/credentials") {
+    if (id === "owner") return json({ error: "Owner-Zugang: Secrets im Cloudflare-Dashboard ändern" }, 400, hdr);
+    const nk = typeof b.openrouter_key === "string" ? b.openrouter_key.trim() : "";
+    const ng = typeof b.github_token === "string" ? b.github_token.trim() : "";
+    if (!nk && !ng) return json({ error: "Nichts zu ändern" }, 400, hdr);
+    if (nk) {
+      if (nk.length > 300) return json({ error: "OpenRouter-Key ungültig" }, 400, hdr);
+      const kr = await fetch(OR + "/key", { headers: { authorization: `Bearer ${nk}` } }).catch(() => null);
+      if (!kr || !kr.ok) return json({ error: "OpenRouter lehnt den Key ab (ungültig oder gesperrt)" }, 400, hdr);
+    }
+    if (ng) {
+      const g = await fetch("https://api.github.com/user", { headers: { authorization: `Bearer ${ng}`, "user-agent": "openrouter-mcp", accept: "application/vnd.github+json" } }).catch(() => null);
+      if (!g || !g.ok) return json({ error: "GitHub lehnt das Token ab (ungültig oder abgelaufen)" }, 400, hdr);
+    }
+    const cur = await unseal(env, await env.ACCOUNTS.get("a:" + id));
+    await env.ACCOUNTS.put("a:" + id, await seal(env, { or: nk || cur.or, gh: ng || cur.gh }));
+    return json({ ok: true }, 200, hdr);
+  }
   const u = await usageOf(env.ACCOUNTS, id);
   if (url.pathname === "/api/limits") {
     const lim = {};
@@ -222,9 +297,9 @@ small,#msg{display:block;min-height:1.4em}.r{display:flex;gap:8px}.r div{flex:1}
 <small>OpenRouter-Key eingeben, Connector-URL für claude.ai erhalten.</small>
 <input id="or" type="password" placeholder="OpenRouter-Key (sk-or-...)" autocomplete="off">
 <input id="code" placeholder="Einladungscode" hidden>
-<details><summary>Optional: GitHub-Token für Dateiaustausch</summary><input id="gh" type="password" placeholder="GitHub-Token (Contents: Read and write)" autocomplete="off"></details>
+<input id="gh" type="password" placeholder="GitHub-Token (Pflicht, Contents: Read and write)" autocomplete="off">
 <button id="go">Starten</button><span id="msg"></span>
-<small>Key holen: <a href="https://openrouter.ai/keys">openrouter.ai/keys</a> (am besten mit Ausgabenlimit). Token: <a href="https://github.com/settings/personal-access-tokens/new">github.com</a>. Keys werden verschlüsselt gespeichert.</small>
+<small>Key holen: <a href="https://openrouter.ai/keys">openrouter.ai/keys</a> (am besten mit Ausgabenlimit). GitHub: <a href="https://github.com/settings/personal-access-tokens/new">fine-grained Token</a> nur für ein Austausch-Repo. Keys werden verschlüsselt gespeichert.</small>
 </div>
 <div id="main" hidden>
 <h2>Connector</h2>
@@ -236,6 +311,11 @@ small,#msg{display:block;min-height:1.4em}.r{display:flex;gap:8px}.r div{flex:1}
 <div class="r"><div><small>$ pro Tag</small><input id="ld" inputmode="decimal"></div><div><small>$ pro Monat</small><input id="lm" inputmode="decimal"></div><div><small>Aufrufe pro Tag</small><input id="lc" inputmode="numeric"></div></div>
 <button id="sv">Speichern</button><span id="m2"></span>
 <small>Kosten kommen aus den Antworten von OpenRouter. Meldet ein Modell keine Kosten, zählen nur Aufrufe.</small>
+<h2>Zugangsdaten ändern</h2>
+<input id="nor" type="password" placeholder="Neuer OpenRouter-Key (leer = unverändert)" autocomplete="off">
+<input id="ngh" type="password" placeholder="Neues GitHub-Token (leer = unverändert)" autocomplete="off">
+<button id="ch">Ändern</button><span id="m3"></span>
+<small>Die Connector-URL bleibt gleich.</small>
 <h2>Konto</h2>
 <button id="out">Abmelden</button><button id="del">Account löschen</button>
 </div>
@@ -255,7 +335,8 @@ if(s.last.length){t.push("","Zuletzt:");s.last.slice(0,8).forEach(e=>t.push(" "+
 $("st").textContent=t.join(L);
 $("ld").value=s.lim.day_usd||"";$("lm").value=s.lim.month_usd||"";$("lc").value=s.lim.day_calls||"";
 show("main");return true}catch(e){try{localStorage.removeItem("t")}catch(_){}show("login");return false}}
-$("go").onclick=async()=>{$("msg").textContent="";try{const j=await api("/signup",{openrouter_key:$("or").value.trim(),github_token:$("gh").value.trim()||undefined,code:$("code").value||undefined});T=j.token;try{localStorage.setItem("t",T)}catch(_){}$("or").value="";$("gh").value="";await load()}catch(e){$("msg").textContent=" Fehler: "+e.message}};
+$("go").onclick=async()=>{$("msg").textContent="";try{const j=await api("/signup",{openrouter_key:$("or").value.trim(),github_token:$("gh").value.trim(),code:$("code").value||undefined});T=j.token;try{localStorage.setItem("t",T)}catch(_){}$("or").value="";$("gh").value="";await load()}catch(e){$("msg").textContent=" Fehler: "+e.message}};
+$("ch").onclick=async()=>{try{await api("/api/credentials",{token:T,openrouter_key:$("nor").value.trim()||undefined,github_token:$("ngh").value.trim()||undefined});$("nor").value="";$("ngh").value="";$("m3").textContent=" gespeichert"}catch(e){$("m3").textContent=" Fehler: "+e.message}};
 $("cp").onclick=async()=>{try{await navigator.clipboard.writeText($("url").textContent);$("cp").textContent="Kopiert"}catch(_){}};
 $("sv").onclick=async()=>{try{await api("/api/limits",{token:T,lim:{day_usd:$("ld").value,month_usd:$("lm").value,day_calls:$("lc").value}});$("m2").textContent=" gespeichert";await load()}catch(e){$("m2").textContent=" Fehler: "+e.message}};
 $("out").onclick=()=>{try{localStorage.removeItem("t")}catch(_){}T="";location.hash="";show("login")};
@@ -286,6 +367,7 @@ async function handleAccountApi(request, url, env) {
   const kr = await fetch(OR + "/key", { headers: { authorization: `Bearer ${orKey}` } }).catch(() => null);
   if (!kr || !kr.ok) return json({ error: "OpenRouter lehnt den Key ab (ungültig oder gesperrt)" }, 400, hdr);
   const hash = await sha256hex(orKey);
+  if (!gh && url.pathname === "/signup") return json({ error: "GitHub-Token fehlt (Pflicht für den Dateiaustausch)" }, 400, hdr);
   if (url.pathname === "/account/delete") { await env.ACCOUNTS.delete("a:" + hash); await env.ACCOUNTS.delete("u:" + hash); return json({ ok: true }, 200, hdr); }
   if (gh) {
     const g = await fetch("https://api.github.com/user", { headers: { authorization: `Bearer ${gh}`, "user-agent": "openrouter-mcp", accept: "application/vnd.github+json" } }).catch(() => null);
@@ -341,7 +423,7 @@ const extOf = (url) => {
   const p = url.protocol === "github:" ? url.pathname.replace(/@[^/]*$/, "") : url.pathname;
   return p.split(".").length > 1 ? p.split(".").pop().toLowerCase() : "";
 };
-const MIME_BY_EXT = { mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", aac: "audio/aac", ogg: "audio/ogg", flac: "audio/flac", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", mp4: "video/mp4", mov: "video/mov", webm: "video/webm", mpeg: "video/mpeg", mpg: "video/mpeg", pdf: "application/pdf" };
+const MIME_BY_EXT = { mp3: "audio/mpeg", wav: "audio/wav", m4a: "audio/mp4", aac: "audio/aac", ogg: "audio/ogg", flac: "audio/flac", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", mp4: "video/mp4", mov: "video/mov", webm: "video/webm", mpeg: "video/mpeg", mpg: "video/mpeg", pdf: "application/pdf", txt: "text/plain", md: "text/markdown", json: "application/json", csv: "text/csv", html: "text/html" };
 const EXT_BY_MIME = { "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/wav": "wav", "audio/L16": "pcm", "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 
 // ---------- GitHub (Datei-Austausch) ----------
@@ -709,7 +791,7 @@ ${text}`, r.status >= 400);
 
 async function callTool(name, args, env) {
   args = args && typeof args === "object" ? args : {};
-  if (!["openrouter_request", "http_request", "ask_model", "list_models"].includes(name)) return null;
+  if (!TOOL_NAMES.includes(name)) return null;
   if (env.M) env.M.model = String(args.model || args.body?.model || args.path || name).slice(0, 80);
   if (args.extra) args = { ...args, extra: await resolveRefs(env, args.extra) };
   if (args.messages) args = { ...args, messages: await resolveRefs(env, args.messages) };
@@ -718,6 +800,8 @@ async function callTool(name, args, env) {
   if (name === "openrouter_request") res = await openrouterRequest(args, env);
   else if (name === "http_request") res = await httpRequest(args);
   else if (name === "ask_model") res = await askModel(args, env);
+  else if (name === "file_put") return filePut(args, env);
+  else if (name === "file_get") return fileGet(args, env);
   else res = await listModels(args, env);
   return saveOutputs(env, res, args.save_to);
 }
@@ -733,7 +817,7 @@ async function handleRpc(msg, env) {
     case "tools/list":
       return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     case "tools/call": {
-      const known = ["openrouter_request", "http_request", "ask_model", "list_models"].includes(params?.name);
+      const known = TOOL_NAMES.includes(params?.name);
       const u = known && env.KV ? await usageOf(env.KV, env.ID) : null;
       const hit = u ? limitHit(u) : "";
       if (hit) return { jsonrpc: "2.0", id, result: toolText(`Limit erreicht: ${hit}. Im Dashboard ändern oder warten.`, true) };
@@ -758,7 +842,7 @@ export default {
     if (url.pathname === "/health") return new Response("ok");
     if (url.pathname === "/" && request.method === "GET") return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'" } });
     if (url.pathname === "/signup" || url.pathname === "/signup-info" || url.pathname === "/account/delete") return handleAccountApi(request, url, env);
-    if (url.pathname === "/api/state" || url.pathname === "/api/limits") return handleDash(request, url, env);
+    if (url.pathname === "/api/state" || url.pathname === "/api/limits" || url.pathname === "/api/credentials") return handleDash(request, url, env);
     if (url.pathname !== "/mcp" && !url.pathname.startsWith("/mcp/")) return new Response("Not found", { status: 404 });
     const acct = await accountFor(request, url, env);
     if (!acct) return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });
