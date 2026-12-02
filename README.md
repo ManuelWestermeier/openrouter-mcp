@@ -1,0 +1,99 @@
+# openrouter-mcp
+
+Eigener MCP-Server auf Cloudflare Workers. Verbindet claude.ai / Claude Code mit OpenRouter (alle Modelle: Text, Audio, Video, Bild) plus allgemeinem HTTP-Proxy. Mehrere Accounts möglich: Der Account-Schlüssel ist der SHA-256-Hash des OpenRouter-Keys.
+
+```
+claude.ai / Claude Code
+   │  https://<worker>/mcp/<token>
+   ▼
+Worker ── KV (AES-GCM: OpenRouter-Key + GitHub-Token pro Account)
+   ├─► OpenRouter   (Key des Accounts)
+   └─► GitHub       (Dateiaustausch, Token des Accounts)
+```
+
+## Tools
+
+- `ask_model` – Text, TTS, STT; wählt den Endpunkt automatisch
+- `list_models` – Modelle und Anbieter
+- `openrouter_request` – beliebiger OpenRouter-Endpunkt
+- `http_request` – allgemeiner HTTP-Proxy (OpenRouter-Key wird nie mitgesendet)
+- Ausgabe in GitHub speichern: Parameter `save_to {repo, path, branch, message}`
+- Eingabe aus GitHub: `github:owner/repo/pfad[@ref]` als Medien-URL, `@github:` / `@github-data:` als Platzhalter
+
+## In claude.ai einbinden
+
+Was in den Dialog gehört:
+
+| Feld | Wert |
+|---|---|
+| Name | `OpenRouter` (frei) |
+| URL | `https://openrouter-mcp.mxw.workers.dev/mcp/<token>` |
+| Auth | keine. OAuth-Client-ID und -Secret leer lassen. Das Token steckt in der URL. |
+
+`<token>` = SHA-256-Hash deines OpenRouter-Keys. Du bekommst die fertige URL (mit Token) angezeigt, sobald du auf https://openrouter-mcp.mxw.workers.dev/ einen Account anlegst. Dort kopieren, nicht selbst bauen.
+
+Schritte:
+
+1. Account anlegen (Abschnitt „Als Nutzer“) und die angezeigte Connector-URL kopieren
+2. claude.ai → Einstellungen → Connectors → „Benutzerdefinierten Connector hinzufügen“
+3. Name und URL aus der Tabelle eintragen, OAuth-Felder leer lassen, speichern
+4. Neuen Chat öffnen, Connector über das „+“-Menü aktivieren
+5. Nach Code-Updates: Connector entfernen und neu hinzufügen, damit neue Tools erscheinen
+
+Claude Code:
+
+```
+claude mcp add --transport http openrouter https://<worker>.workers.dev/mcp/<token>
+```
+
+Statt Pfad-Token geht auch der Header `Authorization: Bearer <token>`.
+
+Die URL ist das Passwort. Nicht weitergeben.
+
+## Als Nutzer: Account anlegen
+
+Startseite des Workers öffnen, eintragen:
+- OpenRouter-Key (openrouter.ai/keys), am besten mit Ausgabenlimit
+- optional GitHub-Token (fine-grained, Contents: Read and write, nur das Austausch-Repo)
+- Einladungscode, falls der Betreiber einen gesetzt hat
+
+Ergebnis ist die Connector-URL. Löschen geht auf derselben Seite.
+
+## Als Betreiber: selbst deployen
+
+Voraussetzung: Cloudflare-Account, Node.js, Wrangler.
+
+```
+npm i -g wrangler
+wrangler kv namespace create ACCOUNTS
+```
+
+ID in `wrangler.jsonc` eintragen:
+
+```
+"kv_namespaces": [{ "binding": "ACCOUNTS", "id": "<KV-ID>" }]
+```
+
+Secrets setzen:
+
+```
+openssl rand -base64 32 | wrangler secret put ENC_KEY    # Pflicht, Schlüssel für die Verschlüsselung
+wrangler secret put MCP_TOKEN            # eigener Owner-Token
+wrangler secret put OPENROUTER_API_KEY   # Key für den Owner-Zugang
+wrangler secret put GITHUB_TOKEN         # Token für den Owner-Zugang
+wrangler secret put SIGNUP_CODE          # optional: Einladungscode für Signup
+wrangler deploy
+```
+
+`ENC_KEY` nie ändern oder verlieren, sonst sind gespeicherte Accounts unlesbar.
+
+## Sicherheit
+
+- Keys liegen verschlüsselt im KV. Der Betreiber kann sie trotzdem entschlüsseln.
+- Wer die URL kennt, nutzt den Account (inklusive Guthaben und GitHub-Zugriff).
+- Signup ohne `SIGNUP_CODE` ist offen. Der Code hat kein Rate-Limit, also lang genug wählen.
+- Der Worker setzt keine eigenen Limits. Grenzen: Worker-CPU/RAM, OpenRouter, Client-Timeouts.
+
+## Tests
+
+`node test3.mjs` … `node test6.mjs` (Mock-Umgebung, kein Netzwerk nötig).

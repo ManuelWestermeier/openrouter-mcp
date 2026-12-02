@@ -1,0 +1,30 @@
+import w from "./src/index.js";
+const kv = new Map();
+const ACCOUNTS = { get: async (k) => kv.get(k) ?? null, put: async (k, v) => void kv.set(k, v), delete: async (k) => void kv.delete(k) };
+const ENC_KEY = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))));
+const env = { MCP_TOKEN: "owner", OPENROUTER_API_KEY: "OWNERKEY", ACCOUNTS, ENC_KEY };
+const seen = [];
+globalThis.fetch = async (u, init) => {
+  u = String(u); const h = init?.headers instanceof Headers ? Object.fromEntries(init.headers) : (init?.headers || {});
+  seen.push([u.replace("https://openrouter.ai/api/v1", "OR:").replace("https://api.github.com", "GH:"), h.authorization]);
+  if (u.endsWith("/key")) return h.authorization === "Bearer sk-or-bad" ? new Response("no", { status: 401 }) : Response.json({ data: {} });
+  if (u === "https://api.github.com/user") return h.authorization === "Bearer ghbad" ? new Response("no", { status: 401 }) : Response.json({ login: "x" });
+  if (u.includes("/credits")) { await new Promise(r => setTimeout(r, Math.random() * 20)); return Response.json({ who: h.authorization }); }
+  return new Response("nf", { status: 404 });
+};
+const req = (path, body, hdr = {}, method = "POST") => w.fetch(new Request("https://w.test" + path, { method, headers: { "content-type": "application/json", ...hdr }, body: method === "GET" ? undefined : JSON.stringify(body) }), env);
+const call = async (token, name, args) => { const r = await req("/mcp/" + token, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }); const j = await r.json(); return j.result ? j.result.content[0].text : JSON.stringify(j); };
+console.log("page", (await (await req("/", null, {}, "GET")).text()).includes("Erstellen"));
+console.log("bad key", (await (await req("/signup", { openrouter_key: "sk-or-bad" })).json()));
+console.log("bad gh", (await (await req("/signup", { openrouter_key: "sk-or-A", github_token: "ghbad" })).json()));
+const a = await (await req("/signup", { openrouter_key: "sk-or-A", github_token: "ghA" })).json(); console.log("A", a);
+const b = await (await req("/signup", { openrouter_key: "sk-or-B" })).json(); console.log("B", b);
+const ta = a.url.split("/").pop(), tb = b.url.split("/").pop();
+console.log("hash ok", ta === [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("sk-or-A")))].map(x => x.toString(16).padStart(2, "0")).join(""));
+console.log("stored plaintext?", [...kv.values()].some(v => v.includes("sk-or-")));
+const rs = await Promise.all([...Array(12)].map((_, i) => call(i % 2 ? ta : tb, "openrouter_request", { path: "/credits" }).then(t => [i % 2 ? "A" : "B", t])));
+console.log("isolation", rs.every(([u, t]) => t.includes(u === "A" ? "sk-or-A" : "sk-or-B") && !t.includes(u === "A" ? "sk-or-B" : "sk-or-A")));
+console.log("owner", (await call("owner", "openrouter_request", { path: "/credits" })).includes("OWNERKEY"));
+console.log("bad token", (await call("0".repeat(64), "list_models", {})));
+console.log("B save_to w/o gh:", await call(tb, "ask_model", { model: "x/y", prompt: "p", save_to: { repo: "a/b", path: "c" } }));
+console.log("delete", await (await req("/account/delete", { openrouter_key: "sk-or-A" })).json(), "after:", await call(ta, "list_models", {}));
