@@ -66,7 +66,7 @@ Die URL ist das Passwort. Nicht weitergeben.
 
 ## Als Nutzer: Startseite und Dashboard
 
-Startseite des Workers öffnen, OpenRouter-Key und GitHub-Token eingeben (Einladungscode falls verlangt), „Starten“. Danach erscheint alles auf einer Seite:
+Startseite des Workers öffnen. Die Seite führt in 4 Schritten: OpenRouter-Key, GitHub-Token, Connector in claude.ai einbauen, Testen. Danach erscheint alles auf einer Seite:
 
 - Connector-URL zum Kopieren
 - Nutzung: heute, Monat, gesamt (Aufrufe, Kosten, Tokens), Modelle, letzte Aufrufe

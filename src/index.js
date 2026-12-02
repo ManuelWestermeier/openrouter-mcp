@@ -293,18 +293,44 @@ pre{background:#000;color:#fff;padding:10px;margin:6px 0;white-space:pre-wrap;wo
 small,#msg{display:block;min-height:1.4em}.r{display:flex;gap:8px}.r div{flex:1}
 </style>
 <h1>OpenRouter MCP</h1>
-<div id="login">
-<small>OpenRouter-Key eingeben, Connector-URL für claude.ai erhalten.</small>
-<input id="or" type="password" placeholder="OpenRouter-Key (sk-or-...)" autocomplete="off">
+<small id="pg"></small>
+<div id="s1" class="st">
+<h2>1. OpenRouter-Key</h2>
+<small>Öffne <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">openrouter.ai/keys</a>, klicke "Create Key" (am besten mit Ausgabenlimit) und füge den Key hier ein.</small>
+<input id="or" type="password" placeholder="sk-or-..." autocomplete="off">
 <input id="code" placeholder="Einladungscode" hidden>
-<input id="gh" type="password" placeholder="GitHub-Token (Pflicht, Contents: Read and write)" autocomplete="off">
-<button id="go">Starten</button><span id="msg"></span>
-<small>Key holen: <a href="https://openrouter.ai/keys">openrouter.ai/keys</a> (am besten mit Ausgabenlimit). GitHub: <a href="https://github.com/settings/personal-access-tokens/new">fine-grained Token</a> nur für ein Austausch-Repo. Keys werden verschlüsselt gespeichert.</small>
+<button id="n1">Weiter</button><span id="m1"></span>
+</div>
+<div id="s2" class="st" hidden>
+<h2>2. GitHub-Token (Dateiaustausch)</h2>
+<small>a) <a href="https://github.com/new" target="_blank" rel="noopener">Neues privates Repo</a> anlegen, z. B. "ai-files".</small>
+<small>b) <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained Token</a> erstellen: Repository access = "Only select repositories" und nur dieses Repo. Permissions: Contents = Read and write. Ablaufdatum setzen.</small>
+<small>c) Token hier einfügen.</small>
+<input id="gh" type="password" placeholder="github_pat_..." autocomplete="off">
+<button id="b2">Zurück</button><button id="go">Starten</button><span id="msg"></span>
+<small>Beide Keys werden verschlüsselt gespeichert.</small>
+</div>
+<div id="s3" class="st" hidden>
+<h2>3. In claude.ai einbauen</h2>
+<small>a) Diese URL kopieren (sie ist dein Passwort):</small>
+<pre id="url2"></pre><button id="cp2">Kopieren</button>
+<small>b) <a href="https://claude.ai/settings/connectors" target="_blank" rel="noopener">claude.ai/settings/connectors</a> öffnen, "Benutzerdefinierten Connector hinzufügen".</small>
+<small>c) Name: OpenRouter. URL einfügen. Auth-Felder leer lassen. Hinzufügen.</small>
+<small>d) In einem neuen Chat den Connector einschalten.</small>
+<button id="n3">Weiter</button>
+</div>
+<div id="s4" class="st" hidden>
+<h2>4. Testen</h2>
+<small>Schreib in einem neuen Chat:</small>
+<pre>Nenne mir 5 OpenRouter-Modelle für Text-to-Speech.</pre>
+<small>Dateiaustausch testen (Repo-Namen anpassen):</small>
+<pre>Lege mit file_put die Datei test.txt mit dem Inhalt "hallo" in dein-name/ai-files ab und lies sie mit file_get zurück.</pre>
+<button id="n4">Fertig</button>
 </div>
 <div id="main" hidden>
 <h2>Connector</h2>
-<pre id="url"></pre><button id="cp">Kopieren</button>
-<small>claude.ai &rarr; Einstellungen &rarr; Connectors &rarr; Benutzerdefinierten Connector hinzufügen &rarr; URL einfügen. Auth leer lassen. Die URL ist dein Passwort.</small>
+<pre id="url"></pre><button id="cp">Kopieren</button><button id="gd">Anleitung</button>
+<small>Die URL ist dein Passwort.</small>
 <h2>Nutzung</h2>
 <pre id="st"></pre>
 <h2>Limits (leer = kein Limit)</h2>
@@ -321,12 +347,13 @@ small,#msg{display:block;min-height:1.4em}.r{display:flex;gap:8px}.r div{flex:1}
 </div>
 <script>
 const $=id=>document.getElementById(id);let T="";
-const show=v=>{$("login").hidden=v!=="login";$("main").hidden=v!=="main"};
+const N={login:1,s2:2,s3:3,s4:4};
+const show=v=>{$("main").hidden=v!=="main";for(let i=1;i<5;i++)$("s"+i).hidden=N[v]!==i;$("pg").textContent=v==="main"?"":"Schritt "+N[v]+" von 4"};
 async function api(p,b){const r=await fetch(p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}
 const f=n=>"$"+(+n||0).toFixed(4);
 const row=(l,x)=>l+": "+(x.c||0)+" Aufrufe, "+f(x.cost)+", "+(x.i||0)+" in / "+(x.o||0)+" out";
-async function load(){try{const s=await api("/api/state",{token:T});
-$("url").textContent=s.url;
+async function load(setup){try{const s=await api("/api/state",{token:T});
+$("url").textContent=s.url;$("url2").textContent=s.url;
 const L=String.fromCharCode(10);
 let t=[row("Heute",s.today),row("Monat",s.month),row("Gesamt",s.total)];
 if(s.total.e)t.push("Fehler gesamt: "+s.total.e);
@@ -334,8 +361,12 @@ if(s.models.length){t.push("","Modelle:");s.models.forEach(m=>t.push(" "+m[0]+":
 if(s.last.length){t.push("","Zuletzt:");s.last.slice(0,8).forEach(e=>t.push(" "+e.ts.slice(5,16).replace("T"," ")+" "+e.model+" "+f(e.cost)+(e.err?" FEHLER":"")))}
 $("st").textContent=t.join(L);
 $("ld").value=s.lim.day_usd||"";$("lm").value=s.lim.month_usd||"";$("lc").value=s.lim.day_calls||"";
-show("main");return true}catch(e){try{localStorage.removeItem("t")}catch(_){}show("login");return false}}
-$("go").onclick=async()=>{$("msg").textContent="";try{const j=await api("/signup",{openrouter_key:$("or").value.trim(),github_token:$("gh").value.trim(),code:$("code").value||undefined});T=j.token;try{localStorage.setItem("t",T)}catch(_){}$("or").value="";$("gh").value="";await load()}catch(e){$("msg").textContent=" Fehler: "+e.message}};
+show(setup?"s3":"main");return true}catch(e){try{localStorage.removeItem("t")}catch(_){}show("login");return false}}
+$("go").onclick=async()=>{$("msg").textContent="";try{const j=await api("/signup",{openrouter_key:$("or").value.trim(),github_token:$("gh").value.trim(),code:$("code").value||undefined});T=j.token;try{localStorage.setItem("t",T)}catch(_){}$("or").value="";$("gh").value="";await load(true)}catch(e){$("msg").textContent=" Fehler: "+e.message}};
+$("n1").onclick=()=>{if(!$("or").value.trim()){$("m1").textContent=" Key fehlt";return}$("m1").textContent="";show("s2")};
+$("b2").onclick=()=>show("login");
+$("n3").onclick=()=>show("s4");$("n4").onclick=()=>show("main");$("gd").onclick=()=>show("s3");
+$("cp2").onclick=async()=>{try{await navigator.clipboard.writeText($("url2").textContent);$("cp2").textContent="Kopiert"}catch(_){}};
 $("ch").onclick=async()=>{try{await api("/api/credentials",{token:T,openrouter_key:$("nor").value.trim()||undefined,github_token:$("ngh").value.trim()||undefined});$("nor").value="";$("ngh").value="";$("m3").textContent=" gespeichert"}catch(e){$("m3").textContent=" Fehler: "+e.message}};
 $("cp").onclick=async()=>{try{await navigator.clipboard.writeText($("url").textContent);$("cp").textContent="Kopiert"}catch(_){}};
 $("sv").onclick=async()=>{try{await api("/api/limits",{token:T,lim:{day_usd:$("ld").value,month_usd:$("lm").value,day_calls:$("lc").value}});$("m2").textContent=" gespeichert";await load()}catch(e){$("m2").textContent=" Fehler: "+e.message}};
@@ -811,7 +842,7 @@ async function handleRpc(msg, env) {
   if (id === undefined) return null; // Notification
   switch (method) {
     case "initialize":
-      return { jsonrpc: "2.0", id, result: { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: "openrouter-mcp", version: "3.1.0" } } };
+      return { jsonrpc: "2.0", id, result: { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: "openrouter-mcp", version: "3.2.0" } } };
     case "ping":
       return { jsonrpc: "2.0", id, result: {} };
     case "tools/list":
