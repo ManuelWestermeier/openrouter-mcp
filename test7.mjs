@@ -1,0 +1,25 @@
+import w from "./src/index.js";
+const kv = new Map();
+const ACCOUNTS = { get: async (k, t) => { const v = kv.get(k) ?? null; return t === "json" && v ? JSON.parse(v) : v; }, put: async (k, v) => void kv.set(k, v), delete: async (k) => void kv.delete(k) };
+const env = { MCP_TOKEN: "owner-secret", OPENROUTER_API_KEY: "OWNERKEY", ACCOUNTS, ENC_KEY: btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))) };
+globalThis.fetch = async (u, init) => {
+  u = String(u);
+  if (u.endsWith("/key")) return Response.json({ data: {} });
+  if (u.endsWith("/chat/completions")) return Response.json({ model: "x/y", choices: [{ message: { content: "hi" } }], usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.01 } });
+  return Response.json({});
+};
+const post = (p, b, h = {}) => w.fetch(new Request("https://w" + p, { method: "POST", headers: { "content-type": "application/json", ...h }, body: JSON.stringify(b) }), env);
+const call = async (t, args) => (await (await post("/mcp/" + t, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "ask_model", arguments: args } })).json()).result;
+const s = await (await post("/signup", { openrouter_key: "sk-or-T" })).json();
+console.log("token", s.token?.length === 64);
+await call(s.token, { model: "x/y", prompt: "a" }); await call(s.token, { model: "x/y", prompt: "b" });
+let st = await (await post("/api/state", { token: s.token })).json();
+console.log("today", st.today.c === 2, Math.abs(st.today.cost - 0.02) < 1e-9, st.total.i === 20, st.models[0][0], st.last.length);
+console.log("bad token", (await post("/api/state", { token: "nope" })).status);
+await post("/api/limits", { token: s.token, lim: { day_usd: "0,02", day_calls: "" } });
+const r = await call(s.token, { model: "x/y", prompt: "c" });
+console.log("blocked", r.isError, r.content[0].text);
+await post("/api/limits", { token: s.token, lim: {} });
+console.log("unblocked", !(await call(s.token, { model: "x/y", prompt: "d" })).isError);
+console.log("owner state", (await (await post("/api/state", { token: "owner-secret" })).json()).url.endsWith("/mcp/owner-secret"));
+console.log("delete", (await (await post("/account/delete", { token: s.token })).json()).ok, [...kv.keys()].filter(k => k.includes(s.token)).length === 0);

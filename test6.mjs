@@ -14,7 +14,7 @@ globalThis.fetch = async (u, init) => {
 };
 const req = (path, body, hdr = {}, method = "POST") => w.fetch(new Request("https://w.test" + path, { method, headers: { "content-type": "application/json", ...hdr }, body: method === "GET" ? undefined : JSON.stringify(body) }), env);
 const call = async (token, name, args) => { const r = await req("/mcp/" + token, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }); const j = await r.json(); return j.result ? j.result.content[0].text : JSON.stringify(j); };
-console.log("page", (await (await req("/", null, {}, "GET")).text()).includes("Erstellen"));
+console.log("page", (await (await req("/", null, {}, "GET")).text()).includes("Starten"));
 console.log("bad key", (await (await req("/signup", { openrouter_key: "sk-or-bad" })).json()));
 console.log("bad gh", (await (await req("/signup", { openrouter_key: "sk-or-A", github_token: "ghbad" })).json()));
 const a = await (await req("/signup", { openrouter_key: "sk-or-A", github_token: "ghA" })).json(); console.log("A", a);

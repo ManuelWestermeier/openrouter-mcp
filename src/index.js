@@ -126,71 +126,145 @@ async function unseal(env, str) {
   const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(a) }, await aesKey(env), b64ToBytes(b));
   return JSON.parse(new TextDecoder().decode(pt));
 }
+// ---------- Nutzung & Limits ----------
+// Pro Account in KV (u:<id>). Lesen/Schreiben ist nicht atomar: Zahlen und Limits sind bei vielen
+// gleichzeitigen Aufrufen näherungsweise genau.
+const newM = () => ({ cost: 0, i: 0, o: 0, model: "" });
+function meter(env, u, model) {
+  if (!env.M || !u || typeof u !== "object") return;
+  env.M.cost += Number(u.cost) || 0;
+  env.M.i += Number(u.prompt_tokens) || 0;
+  env.M.o += Number(u.completion_tokens) || 0;
+  if (model && !env.M.model) env.M.model = String(model).slice(0, 80);
+}
+const emptyUsage = () => ({ t: { c: 0, e: 0, cost: 0, i: 0, o: 0 }, d: {}, m: {}, l: [], lim: {} });
+const dayKey = () => new Date().toISOString().slice(0, 10);
+async function usageOf(kv, id) {
+  try { const u = await kv.get("u:" + id, "json"); return u && u.t ? u : emptyUsage(); } catch { return emptyUsage(); }
+}
+function monthSum(u) {
+  const p = dayKey().slice(0, 7), r = { c: 0, cost: 0, i: 0, o: 0 };
+  for (const k in u.d) if (k.startsWith(p)) for (const f in r) r[f] += u.d[k][f] || 0;
+  return r;
+}
+function limitHit(u) {
+  const lim = u.lim || {}, d = u.d[dayKey()] || {};
+  if (lim.day_calls > 0 && (d.c || 0) >= lim.day_calls) return `Tageslimit ${lim.day_calls} Aufrufe`;
+  if (lim.day_usd > 0 && (d.cost || 0) >= lim.day_usd) return `Tageslimit $${lim.day_usd}`;
+  if (lim.month_usd > 0 && monthSum(u).cost >= lim.month_usd) return `Monatslimit $${lim.month_usd}`;
+  return "";
+}
+async function recordUsage(env, u, name, isErr) {
+  const m = env.M, k = dayKey(), model = m.model || name;
+  const add = (o) => { o.c = (o.c || 0) + 1; o.cost = (o.cost || 0) + m.cost; o.i = (o.i || 0) + m.i; o.o = (o.o || 0) + m.o; };
+  add(u.t); if (isErr) u.t.e++;
+  add((u.d[k] ||= {}));
+  add((u.m[model] ||= {}));
+  u.l.unshift({ ts: new Date().toISOString(), tool: name, model, cost: m.cost, i: m.i, o: m.o, err: isErr ? 1 : 0 });
+  u.l = u.l.slice(0, 20);
+  for (const d of Object.keys(u.d).sort().slice(0, -62)) delete u.d[d];
+  const ms = Object.entries(u.m);
+  if (ms.length > 60) { ms.sort((a, b) => b[1].c - a[1].c); u.m = Object.fromEntries(ms.slice(0, 50)); }
+  try { await env.KV.put("u:" + env.ID, JSON.stringify(u)); } catch {}
+}
+async function idFor(env, token) {
+  if (typeof token !== "string" || !token) return null;
+  if (env.MCP_TOKEN && safeEqual(token, env.MCP_TOKEN)) return "owner";
+  if (/^[0-9a-f]{64}$/.test(token) && env.ACCOUNTS && await env.ACCOUNTS.get("a:" + token)) return token;
+  return null;
+}
+async function handleDash(request, url, env) {
+  const hdr = { "cache-control": "no-store" };
+  if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, hdr);
+  let b; try { b = await request.json(); } catch { return json({ error: "Ungültiges JSON" }, 400, hdr); }
+  const id = await idFor(env, b?.token);
+  if (!id) return json({ error: "Unbekannter Zugang" }, 401, hdr);
+  const u = await usageOf(env.ACCOUNTS, id);
+  if (url.pathname === "/api/limits") {
+    const lim = {};
+    for (const f of ["day_usd", "month_usd", "day_calls"]) {
+      const x = Number(String(b?.lim?.[f] ?? "").replace(",", "."));
+      if (x > 0 && x < 1e9) lim[f] = f === "day_calls" ? Math.floor(x) : x;
+    }
+    u.lim = lim;
+    await env.ACCOUNTS.put("u:" + id, JSON.stringify(u));
+    return json({ ok: true }, 200, hdr);
+  }
+  const models = Object.entries(u.m).sort((a, c) => c[1].c - a[1].c).slice(0, 10);
+  return json({ url: `${url.origin}/mcp/${b.token}`, today: u.d[dayKey()] || {}, month: monthSum(u), total: u.t, models, last: u.l, lim: u.lim || {} }, 200, hdr);
+}
+
 // Liefert die Zugangsdaten für diese Anfrage: { OPENROUTER_API_KEY, GITHUB_TOKEN } oder null.
 async function accountFor(request, url, env) {
   const h = request.headers.get("authorization") || "";
   const m = url.pathname.match(/^\/mcp\/([^/]+)$/); // Token im Pfad für Clients ohne Header-Support (claude.ai)
   const token = h.startsWith("Bearer ") ? h.slice(7) : m ? decodeURIComponent(m[1]) : "";
   if (!token) return null;
-  if (env.MCP_TOKEN && safeEqual(token, env.MCP_TOKEN)) return { OPENROUTER_API_KEY: env.OPENROUTER_API_KEY, GITHUB_TOKEN: env.GITHUB_TOKEN };
+  if (env.MCP_TOKEN && safeEqual(token, env.MCP_TOKEN)) return { OPENROUTER_API_KEY: env.OPENROUTER_API_KEY, GITHUB_TOKEN: env.GITHUB_TOKEN, ID: "owner", KV: env.ACCOUNTS, M: newM() };
   if (!/^[0-9a-f]{64}$/.test(token) || !env.ACCOUNTS || !env.ENC_KEY) return null;
   const v = await env.ACCOUNTS.get("a:" + token);
   if (!v) return null;
-  try { const a = await unseal(env, v); return { OPENROUTER_API_KEY: a.or, GITHUB_TOKEN: a.gh }; } catch { return null; }
+  try { const a = await unseal(env, v); return { OPENROUTER_API_KEY: a.or, GITHUB_TOKEN: a.gh, ID: token, KV: env.ACCOUNTS, M: newM() }; } catch { return null; }
 }
 
 const PAGE = `<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>OpenRouter MCP</title>
 <style>
-body{font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#fff;color:#000;max-width:600px;margin:40px auto;padding:0 16px}
-h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 6px;text-transform:uppercase;letter-spacing:.05em}
-a{color:#000}input,button{font:inherit;color:#000;background:#fff;border:1px solid #000;border-radius:0;padding:8px;width:100%;box-sizing:border-box;margin:4px 0 12px}
-button{width:auto;cursor:pointer;padding:8px 16px;margin-right:8px}button:hover{background:#000;color:#fff}
-pre,code{background:#000;color:#fff;padding:2px 4px;word-break:break-all;white-space:pre-wrap}pre{padding:10px}
-ul,ol{padding-left:20px;margin:6px 0}#msg{min-height:1.5em}
+body{font:15px/1.5 ui-monospace,Menlo,Consolas,monospace;background:#fff;color:#000;max-width:560px;margin:40px auto;padding:0 16px}
+h1{font-size:20px;margin:0 0 12px}h2{font-size:13px;margin:26px 0 6px;text-transform:uppercase;letter-spacing:.08em;border-bottom:1px solid #000}
+a{color:#000}input,button,summary{font:inherit;color:#000}
+input{background:#fff;border:1px solid #000;border-radius:0;padding:8px;width:100%;box-sizing:border-box;margin:4px 0 10px}
+button{background:#fff;border:1px solid #000;border-radius:0;padding:8px 14px;margin:0 6px 6px 0;cursor:pointer}button:hover{background:#000;color:#fff}
+pre{background:#000;color:#fff;padding:10px;margin:6px 0;white-space:pre-wrap;word-break:break-all}
+small,#msg{display:block;min-height:1.4em}.r{display:flex;gap:8px}.r div{flex:1}
 </style>
 <h1>OpenRouter MCP</h1>
-<p>Dein Claude mit OpenRouter verbinden. Jedes Modell, Audio, Video, Proxy. Dein Key, deine Limits.</p>
-
-<h2>Setup</h2>
-<ol>
-<li>OpenRouter-Key: <a href="https://openrouter.ai/keys" target="_blank" rel="noreferrer">openrouter.ai/keys</a> (Ausgabenlimit setzen)</li>
-<li>Optional GitHub-Token für Dateien: <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">fine-grained</a>, ein Repo, "Contents: Read and write"</li>
-<li>Unten eintragen, URL kopieren</li>
-<li>Claude: Connector hinzufügen, URL einfügen. Claude Code: <code>claude mcp add --transport http openrouter URL</code></li>
-</ol>
-
-<h2>Account</h2>
-OpenRouter-Key<input id="or" type="password" autocomplete="off">
-GitHub-Token (optional)<input id="gh" type="password" autocomplete="off">
-<div id="cw" style="display:none">Einladungscode<input id="code" type="password" autocomplete="off"></div>
-<button id="go">Erstellen / Aktualisieren</button><button id="del">Löschen</button>
-<p id="msg"></p>
-<div id="out" style="display:none">Connector-URL (geheim, wie ein Passwort):<pre id="url"></pre></div>
-
-<h2>Tools</h2>
-<ul>
-<li>ask_model: jedes Modell, media-URLs (Bild, Audio, Video, PDF), STT/TTS automatisch</li>
-<li>list_models: Modelle suchen</li>
-<li>openrouter_request: roher OpenRouter-Proxy mit deinem Key</li>
-<li>http_request: normaler HTTP-Proxy, ohne Key</li>
-</ul>
-
-<h2>Dateien via GitHub</h2>
-<ul>
-<li>Speichern: <code>save_to: {repo, path, branch}</code></li>
-<li>Lesen: media-URL <code>github:owner/repo/pfad</code> oder in Parametern <code>@github:owner/repo/pfad</code></li>
-</ul>
-
-<h2>Hinweis</h2>
-<p>Keys liegen verschlüsselt beim Betreiber, der sie technisch lesen könnte. Wer deine URL kennt, kann deinen Key verbrauchen.</p>
-
+<div id="login">
+<small>OpenRouter-Key eingeben, Connector-URL für claude.ai erhalten.</small>
+<input id="or" type="password" placeholder="OpenRouter-Key (sk-or-...)" autocomplete="off">
+<input id="code" placeholder="Einladungscode" hidden>
+<details><summary>Optional: GitHub-Token für Dateiaustausch</summary><input id="gh" type="password" placeholder="GitHub-Token (Contents: Read and write)" autocomplete="off"></details>
+<button id="go">Starten</button><span id="msg"></span>
+<small>Key holen: <a href="https://openrouter.ai/keys">openrouter.ai/keys</a> (am besten mit Ausgabenlimit). Token: <a href="https://github.com/settings/personal-access-tokens/new">github.com</a>. Keys werden verschlüsselt gespeichert.</small>
+</div>
+<div id="main" hidden>
+<h2>Connector</h2>
+<pre id="url"></pre><button id="cp">Kopieren</button>
+<small>claude.ai &rarr; Einstellungen &rarr; Connectors &rarr; Benutzerdefinierten Connector hinzufügen &rarr; URL einfügen. Auth leer lassen. Die URL ist dein Passwort.</small>
+<h2>Nutzung</h2>
+<pre id="st"></pre>
+<h2>Limits (leer = kein Limit)</h2>
+<div class="r"><div><small>$ pro Tag</small><input id="ld" inputmode="decimal"></div><div><small>$ pro Monat</small><input id="lm" inputmode="decimal"></div><div><small>Aufrufe pro Tag</small><input id="lc" inputmode="numeric"></div></div>
+<button id="sv">Speichern</button><span id="m2"></span>
+<small>Kosten kommen aus den Antworten von OpenRouter. Meldet ein Modell keine Kosten, zählen nur Aufrufe.</small>
+<h2>Konto</h2>
+<button id="out">Abmelden</button><button id="del">Account löschen</button>
+</div>
 <script>
-const $=id=>document.getElementById(id);
-fetch("/signup-info").then(r=>r.json()).then(i=>{if(i.code)$("cw").style.display="block"}).catch(()=>{});
-async function post(path){$("msg").textContent="";const r=await fetch(path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({openrouter_key:$("or").value.trim(),github_token:$("gh").value.trim()||undefined,code:$("code").value||undefined})});const j=await r.json().catch(()=>({}));if(!r.ok){$("msg").textContent="Fehler: "+(j.error||r.status);return null}return j}
-$("go").onclick=async()=>{const j=await post("/signup");if(j){$("url").textContent=j.url;$("out").style.display="block";$("msg").textContent=j.github?"OK, GitHub-Token gespeichert.":"OK, kein GitHub-Token."}};
-$("del").onclick=async()=>{if(!confirm("Account löschen?"))return;const j=await post("/account/delete");if(j){$("out").style.display="none";$("msg").textContent="Gelöscht."}};
-</script></html>`;
+const $=id=>document.getElementById(id);let T="";
+const show=v=>{$("login").hidden=v!=="login";$("main").hidden=v!=="main"};
+async function api(p,b){const r=await fetch(p,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(b)});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.status);return j}
+const f=n=>"$"+(+n||0).toFixed(4);
+const row=(l,x)=>l+": "+(x.c||0)+" Aufrufe, "+f(x.cost)+", "+(x.i||0)+" in / "+(x.o||0)+" out";
+async function load(){try{const s=await api("/api/state",{token:T});
+$("url").textContent=s.url;
+const L=String.fromCharCode(10);
+let t=[row("Heute",s.today),row("Monat",s.month),row("Gesamt",s.total)];
+if(s.total.e)t.push("Fehler gesamt: "+s.total.e);
+if(s.models.length){t.push("","Modelle:");s.models.forEach(m=>t.push(" "+m[0]+": "+m[1].c+"x, "+f(m[1].cost)))}
+if(s.last.length){t.push("","Zuletzt:");s.last.slice(0,8).forEach(e=>t.push(" "+e.ts.slice(5,16).replace("T"," ")+" "+e.model+" "+f(e.cost)+(e.err?" FEHLER":"")))}
+$("st").textContent=t.join(L);
+$("ld").value=s.lim.day_usd||"";$("lm").value=s.lim.month_usd||"";$("lc").value=s.lim.day_calls||"";
+show("main");return true}catch(e){try{localStorage.removeItem("t")}catch(_){}show("login");return false}}
+$("go").onclick=async()=>{$("msg").textContent="";try{const j=await api("/signup",{openrouter_key:$("or").value.trim(),github_token:$("gh").value.trim()||undefined,code:$("code").value||undefined});T=j.token;try{localStorage.setItem("t",T)}catch(_){}$("or").value="";$("gh").value="";await load()}catch(e){$("msg").textContent=" Fehler: "+e.message}};
+$("cp").onclick=async()=>{try{await navigator.clipboard.writeText($("url").textContent);$("cp").textContent="Kopiert"}catch(_){}};
+$("sv").onclick=async()=>{try{await api("/api/limits",{token:T,lim:{day_usd:$("ld").value,month_usd:$("lm").value,day_calls:$("lc").value}});$("m2").textContent=" gespeichert";await load()}catch(e){$("m2").textContent=" Fehler: "+e.message}};
+$("out").onclick=()=>{try{localStorage.removeItem("t")}catch(_){}T="";location.hash="";show("login")};
+$("del").onclick=async()=>{if(!confirm("Account und Nutzungsdaten endgültig löschen?"))return;try{await api("/account/delete",{token:T});$("out").onclick()}catch(e){$("m2").textContent=" Fehler: "+e.message}};
+(async()=>{fetch("/signup-info").then(r=>r.json()).then(j=>{$("code").hidden=!j.code}).catch(()=>{});
+let t=location.hash.slice(1);if(!t){try{t=localStorage.getItem("t")||""}catch(_){}}
+if(t){T=t;try{localStorage.setItem("t",T)}catch(_){}history.replaceState(null,"",location.pathname);await load()}else show("login")})();
+</script>
+`;
 
 async function handleAccountApi(request, url, env) {
   const hdr = { "cache-control": "no-store" };
@@ -199,6 +273,12 @@ async function handleAccountApi(request, url, env) {
   if (!env.ACCOUNTS || !env.ENC_KEY) return json({ error: "Accounts sind auf diesem Worker nicht eingerichtet" }, 501, hdr);
   let b;
   try { b = await request.json(); } catch { return json({ error: "Ungültiges JSON" }, 400, hdr); }
+  if (url.pathname === "/account/delete" && b?.token) {
+    const id = await idFor(env, b.token);
+    if (!id || id === "owner") return json({ error: "Zugang unbekannt oder nicht löschbar" }, 400, hdr);
+    await env.ACCOUNTS.delete("a:" + id); await env.ACCOUNTS.delete("u:" + id);
+    return json({ ok: true }, 200, hdr);
+  }
   const orKey = typeof b?.openrouter_key === "string" ? b.openrouter_key.trim() : "";
   const gh = typeof b?.github_token === "string" && b.github_token.trim() ? b.github_token.trim() : undefined;
   if (env.SIGNUP_CODE && !safeEqual(String(b?.code || ""), env.SIGNUP_CODE)) return json({ error: "Einladungscode falsch" }, 403, hdr);
@@ -206,13 +286,13 @@ async function handleAccountApi(request, url, env) {
   const kr = await fetch(OR + "/key", { headers: { authorization: `Bearer ${orKey}` } }).catch(() => null);
   if (!kr || !kr.ok) return json({ error: "OpenRouter lehnt den Key ab (ungültig oder gesperrt)" }, 400, hdr);
   const hash = await sha256hex(orKey);
-  if (url.pathname === "/account/delete") { await env.ACCOUNTS.delete("a:" + hash); return json({ ok: true }, 200, hdr); }
+  if (url.pathname === "/account/delete") { await env.ACCOUNTS.delete("a:" + hash); await env.ACCOUNTS.delete("u:" + hash); return json({ ok: true }, 200, hdr); }
   if (gh) {
     const g = await fetch("https://api.github.com/user", { headers: { authorization: `Bearer ${gh}`, "user-agent": "openrouter-mcp", accept: "application/vnd.github+json" } }).catch(() => null);
     if (!g || !g.ok) return json({ error: "GitHub lehnt das Token ab (ungültig oder abgelaufen)" }, 400, hdr);
   }
   await env.ACCOUNTS.put("a:" + hash, await seal(env, { or: orKey, gh }));
-  return json({ ok: true, url: `${url.origin}/mcp/${hash}`, github: !!gh }, 200, hdr);
+  return json({ ok: true, token: hash, url: `${url.origin}/mcp/${hash}`, github: !!gh }, 200, hdr);
 }
 
 // ---------- OpenRouter ----------
@@ -234,6 +314,7 @@ async function orFetch(env, path, init = {}) {
   let data;
   try { data = JSON.parse(text); } catch { data = { raw: text.slice(0, 500) }; }
   if (!r.ok) throw new Error(`OpenRouter ${r.status}: ${data?.error?.message || text.slice(0, 300)}`);
+  meter(env, data?.usage, data?.model);
   return data;
 }
 
@@ -475,6 +556,7 @@ async function chat(env, model, messages, args, extra) {
     if (dl?.audio?.transcript) transcript += dl.audio.transcript;
     if (j.usage) usage = j.usage;
   }
+  meter(env, usage, model);
   return collectOutput({ content: text }, { usage, model }, model, audio, transcript);
 }
 
@@ -586,6 +668,7 @@ async function openrouterRequest(args, env) {
   const r = await orRaw(env, url.pathname.replace(/^\/api\/v1/, "") + url.search, { method, body });
   const ct = (r.headers.get("content-type") || "").split(";")[0].toLowerCase();
   const buf = await readCapped(r);
+  if (ct.includes("json") && buf.length < 2e6) { try { const j = JSON.parse(new TextDecoder().decode(buf)); meter(env, j?.usage, j?.model); } catch {} }
   const head = `HTTP ${r.status}`;
   if (/^(audio|image)\//.test(ct) && r.ok) {
     return { content: [{ type: "text", text: `${head} ${ct} ${buf.length} Bytes` }, { type: ct.startsWith("audio") ? "audio" : "image", data: toBase64(buf), mimeType: ct }], isError: false };
@@ -627,6 +710,7 @@ ${text}`, r.status >= 400);
 async function callTool(name, args, env) {
   args = args && typeof args === "object" ? args : {};
   if (!["openrouter_request", "http_request", "ask_model", "list_models"].includes(name)) return null;
+  if (env.M) env.M.model = String(args.model || args.body?.model || args.path || name).slice(0, 80);
   if (args.extra) args = { ...args, extra: await resolveRefs(env, args.extra) };
   if (args.messages) args = { ...args, messages: await resolveRefs(env, args.messages) };
   if (args.body && typeof args.body === "object") args = { ...args, body: await resolveRefs(env, args.body) };
@@ -643,17 +727,23 @@ async function handleRpc(msg, env) {
   if (id === undefined) return null; // Notification
   switch (method) {
     case "initialize":
-      return { jsonrpc: "2.0", id, result: { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: "openrouter-mcp", version: "3.0.0" } } };
+      return { jsonrpc: "2.0", id, result: { protocolVersion: PROTOCOL, capabilities: { tools: {} }, serverInfo: { name: "openrouter-mcp", version: "3.1.0" } } };
     case "ping":
       return { jsonrpc: "2.0", id, result: {} };
     case "tools/list":
       return { jsonrpc: "2.0", id, result: { tools: TOOLS } };
     case "tools/call": {
+      const known = ["openrouter_request", "http_request", "ask_model", "list_models"].includes(params?.name);
+      const u = known && env.KV ? await usageOf(env.KV, env.ID) : null;
+      const hit = u ? limitHit(u) : "";
+      if (hit) return { jsonrpc: "2.0", id, result: toolText(`Limit erreicht: ${hit}. Im Dashboard ändern oder warten.`, true) };
       try {
         const r = await callTool(params?.name, params?.arguments, env);
         if (!r) return { jsonrpc: "2.0", id, error: { code: -32602, message: `Unbekanntes Tool: ${params?.name}` } };
+        if (u) await recordUsage(env, u, params.name, !!r.isError);
         return { jsonrpc: "2.0", id, result: r };
       } catch (e) {
+        if (u) await recordUsage(env, u, params.name, true);
         return { jsonrpc: "2.0", id, result: toolText(String(e.message || e), true) };
       }
     }
@@ -668,6 +758,7 @@ export default {
     if (url.pathname === "/health") return new Response("ok");
     if (url.pathname === "/" && request.method === "GET") return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "content-security-policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'" } });
     if (url.pathname === "/signup" || url.pathname === "/signup-info" || url.pathname === "/account/delete") return handleAccountApi(request, url, env);
+    if (url.pathname === "/api/state" || url.pathname === "/api/limits") return handleDash(request, url, env);
     if (url.pathname !== "/mcp" && !url.pathname.startsWith("/mcp/")) return new Response("Not found", { status: 404 });
     const acct = await accountFor(request, url, env);
     if (!acct) return json({ error: "unauthorized" }, 401, { "www-authenticate": "Bearer" });

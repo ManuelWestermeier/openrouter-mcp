@@ -50,14 +50,21 @@ Statt Pfad-Token geht auch der Header `Authorization: Bearer <token>`.
 
 Die URL ist das Passwort. Nicht weitergeben.
 
-## Als Nutzer: Account anlegen
+## Als Nutzer: Startseite und Dashboard
 
-Startseite des Workers öffnen, eintragen:
-- OpenRouter-Key (openrouter.ai/keys), am besten mit Ausgabenlimit
-- optional GitHub-Token (fine-grained, Contents: Read and write, nur das Austausch-Repo)
-- Einladungscode, falls der Betreiber einen gesetzt hat
+Startseite des Workers öffnen, OpenRouter-Key eingeben (optional GitHub-Token, Einladungscode falls verlangt), „Starten“. Danach erscheint alles auf einer Seite:
 
-Ergebnis ist die Connector-URL. Löschen geht auf derselben Seite.
+- Connector-URL zum Kopieren
+- Nutzung: heute, Monat, gesamt (Aufrufe, Kosten, Tokens), Modelle, letzte Aufrufe
+- Limits: $ pro Tag, $ pro Monat, Aufrufe pro Tag. Leer = kein Limit. Bei Überschreitung antwortet der Server mit „Limit erreicht“.
+- Abmelden / Account löschen (löscht auch die Nutzungsdaten)
+
+Der Browser merkt sich den Zugang. Wiederkehrend öffnest du einfach die Startseite. Auf einem anderen Gerät: `https://<worker>/#<token>` (Fragment geht nie an den Server).
+
+Hinweise:
+- Kosten stammen aus der `usage`-Angabe in OpenRouter-Antworten. Fehlt sie (z. B. manche Audio-Modelle), zählen nur Aufrufe, und $-Limits greifen dafür nicht.
+- Zähler und Limits liegen in KV, Lesen/Schreiben ist nicht atomar. Bei vielen parallelen Aufrufen sind sie näherungsweise genau.
+- Der Owner-Zugang (`MCP_TOKEN`) hat ebenfalls Dashboard und Limits, ist aber nicht löschbar.
 
 ## Als Betreiber: selbst deployen
 
@@ -96,4 +103,4 @@ wrangler deploy
 
 ## Tests
 
-`node test3.mjs` … `node test6.mjs` (Mock-Umgebung, kein Netzwerk nötig).
+`node test3.mjs` … `node test7.mjs` (Mock-Umgebung, kein Netzwerk nötig).
